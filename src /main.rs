@@ -1,18 +1,29 @@
+mod storage;
 mod transaction;
 mod wallet;
 
-use transaction::SignedTransaction;
+use std::path::Path;
 use wallet::Wallet;
 
+const PATH: &str = "wallet.json";
+
 fn main() {
-    let alice = Wallet::new();
-    let bob = Wallet::new();
-    println!("Alice: {}\nBob:   {}", alice.address(), bob.address());
+    let password = rpassword::prompt_password("Password: ").unwrap();
 
-    let mut tx = SignedTransaction::create(&alice, &bob.address(), 50, 0);
-    println!("\n{}", serde_json::to_string_pretty(&tx).unwrap());
-    println!("\nValid tx: {:?}", tx.verify());
+    let wallet = if Path::new(PATH).exists() {
+        match storage::load(PATH, &password) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return;
+            }
+        }
+    } else {
+        let w = Wallet::new();
+        storage::save(&w, &password, PATH).expect("could not save wallet");
+        println!("Created new wallet at {PATH}");
+        w
+    };
 
-    tx.body.amount = 5000; // tamper with it
-    println!("Tampered: {:?}", tx.verify());
+    println!("Address: {}", wallet.address());
 }
