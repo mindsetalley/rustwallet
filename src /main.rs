@@ -2,6 +2,7 @@ mod ledger;
 mod storage;
 mod transaction;
 mod wallet;
+mod api;
 
 use clap::{Parser, Subcommand};
 use ledger::Blockchain;
@@ -45,6 +46,11 @@ enum Command {
     Chain,
     /// Verify the whole chain from genesis
     Validate,
+    /// Start the local HTTP API for the web frontend
+    Serve {
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+    },
 }
 
 fn main() {
@@ -153,6 +159,12 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Validate => {
             let chain = Blockchain::load(CHAIN_PATH)?; // load() validates
             println!("Chain is valid ({} blocks)", chain.blocks.len());
+        }
+
+        Command::Serve { port } => {
+            tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())?
+                .block_on(api::serve(port))?;
         }
     }
     Ok(())
