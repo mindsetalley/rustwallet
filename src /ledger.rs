@@ -1,12 +1,7 @@
-use crate::transaction::SignedTransaction;
+use crate::{transaction::SignedTransaction, util};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    fs,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, fs, path::Path};
 
 pub const DIFFICULTY: usize = 4; // hash must start with this many hex zeros
 pub const REWARD: u64 = 50;
@@ -126,7 +121,7 @@ impl Blockchain {
 
     pub fn save(&self, path: &str) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())
+        util::write_atomic(path, json.as_bytes())
     }
 
     /// Check the entire chain from genesis and return the resulting state.
@@ -176,7 +171,7 @@ impl Blockchain {
         let prev = self.blocks.last().unwrap();
         let mut block = Block {
             index: prev.index + 1,
-            timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            timestamp: util::now_secs(),
             prev_hash: prev.hash.clone(),
             miner: miner.to_string(),
             transactions: included,
