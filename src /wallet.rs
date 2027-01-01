@@ -1,5 +1,4 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 
 pub struct Wallet {
@@ -7,16 +6,8 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    pub fn new() -> Self {
-        Self { signing_key: SigningKey::generate(&mut OsRng) }
-    }
-
     pub fn from_secret_bytes(bytes: [u8; 32]) -> Self {
         Self { signing_key: SigningKey::from_bytes(&bytes) }
-    }
-
-    pub fn secret_bytes(&self) -> [u8; 32] {
-        self.signing_key.to_bytes()
     }
 
     pub fn public_key(&self) -> VerifyingKey {
