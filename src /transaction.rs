@@ -30,6 +30,11 @@ impl SignedTransaction {
         }
     }
 
+    /// Short unique id for display and alerts (first 32 hex chars of the signature).
+    pub fn id(&self) -> String {
+        self.signature.chars().take(32).collect()
+    }
+
     pub fn verify(&self) -> Result<(), String> {
         let pk_bytes: [u8; 32] = hex::decode(&self.public_key)
             .map_err(|e| e.to_string())?
