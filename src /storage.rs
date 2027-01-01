@@ -1,89 +1,126 @@
+//! Encrypted wallet file (version 2).
+//!
+//! Inside the ciphertext: the 12-word recovery phrase and (optionally) the 2FA secret.
+//! The private key itself is never stored: it is re-derived from the phrase on unlock.
+
 use argon2::Argon2;
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::wallet::Wallet;
+use crate::util;
 
-/// What actually gets written to disk. Nothing here is secret on its own.
+/// Everything secret. Wiped from memory when dropped.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Secrets {
+    pub mnemonic: String,
+    pub totp_secret: Option<String>, // base32; None = 2FA off
+}
+
+/// What is written to disk. The address is public and doubles as authenticated data,
+/// so editing it makes decryption fail.
 #[derive(Serialize, Deserialize)]
 struct KeyFile {
     version: u8,
-    salt: String,       // hex, 16 bytes, feeds Argon2
-    nonce: String,      // hex, 12 bytes, feeds ChaCha20-Poly1305
-    ciphertext: String, // hex, encrypted private key + auth tag
+    address: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
 }
 
-/// Turn a password into a 32-byte encryption key (deliberately slow and memory-hungry).
-fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
-    let mut key = [0u8; 32];
+fn derive_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut key = Zeroizing::new([0u8; 32]);
     Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .hash_password_into(password.as_bytes(), salt, &mut *key)
         .map_err(|e| e.to_string())?;
     Ok(key)
 }
 
-pub fn save(wallet: &Wallet, password: &str, path: &str) -> Result<(), String> {
-    // Fresh random salt and nonce for every save
+pub fn save(secrets: &Secrets, address: &str, password: &str, path: &str) -> Result<(), String> {
     let mut salt = [0u8; 16];
-    let mut nonce_bytes = [0u8; 12];
+    let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut nonce_bytes);
+    OsRng.fill_bytes(&mut nonce);
 
-    let mut key = derive_key(password, &salt)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let key = derive_key(password, &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|e| e.to_string())?;
 
-    let mut secret = wallet.secret_bytes();
+    let plain = Zeroizing::new(serde_json::to_vec(secrets).map_err(|e| e.to_string())?);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), secret.as_ref())
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: address.as_bytes() })
         .map_err(|_| "encryption failed".to_string())?;
 
-    // Wipe secrets from memory as soon as we're done with them
-    secret.zeroize();
-    key.zeroize();
-
     let file = KeyFile {
-        version: 1,
+        version: 2,
+        address: address.to_string(),
         salt: hex::encode(salt),
-        nonce: hex::encode(nonce_bytes),
+        nonce: hex::encode(nonce),
         ciphertext: hex::encode(ciphertext),
     };
     let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    util::write_atomic(path, json.as_bytes())
 }
 
-pub fn load(path: &str, password: &str) -> Result<Wallet, String> {
+pub fn load(path: &str, password: &str) -> Result<Secrets, String> {
     let json = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let file: KeyFile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-
-    let salt = hex::decode(&file.salt).map_err(|e| e.to_string())?;
-    let nonce_bytes = hex::decode(&file.nonce).map_err(|e| e.to_string())?;
-    let ciphertext = hex::decode(&file.ciphertext).map_err(|e| e.to_string())?;
-    if nonce_bytes.len() != 12 {
-        return Err("corrupted key file (bad nonce)".into());
+    let file: KeyFile = serde_json::from_str(&json)
+        .map_err(|_| "unrecognised wallet file (old format? delete it and create a new wallet)".to_string())?;
+    if file.version != 2 {
+        return Err("unsupported wallet file version".into());
     }
 
-    let mut key = derive_key(password, &salt)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|e| e.to_string())?;
-    key.zeroize();
+    let salt = hex::decode(&file.salt).map_err(|e| e.to_string())?;
+    let nonce = hex::decode(&file.nonce).map_err(|e| e.to_string())?;
+    let ciphertext = hex::decode(&file.ciphertext).map_err(|e| e.to_string())?;
+    if nonce.len() != 12 {
+        return Err("corrupted wallet file (bad nonce)".into());
+    }
 
-    // The auth tag makes this fail if the password is wrong OR the file was altered
-    let mut plain = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
-        .map_err(|_| "wrong password or corrupted file".to_string())?;
+    let key = derive_key(password, &salt)?;
+    let cipher = ChaCha20Poly1305::new_from_slice(&*key).map_err(|e| e.to_string())?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload { msg: &ciphertext, aad: file.address.as_bytes() },
+            )
+            .map_err(|_| "wrong password or corrupted file".to_string())?,
+    );
+    serde_json::from_slice(&plain).map_err(|_| "corrupted wallet contents".to_string())
+}
 
-    let mut secret: [u8; 32] = plain
-        .as_slice()
-        .try_into()
-        .map_err(|_| "corrupted key file (bad key length)".to_string())?;
-    plain.zeroize();
+/// The wallet's public address, readable without the password (shown on the lock screen).
+pub fn peek_address(path: &str) -> Option<String> {
+    let json = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<KeyFile>(&json).ok().map(|f| f.address)
+}
 
-    let wallet = Wallet::from_secret_bytes(secret);
-    secret.zeroize();
-    Ok(wallet)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_wrong_password() {
+        let path = std::env::temp_dir().join("rw_test_wallet.json");
+        let path = path.to_str().unwrap();
+        let s = Secrets { mnemonic: "a b c".into(), totp_secret: Some("XYZ".into()) };
+        save(&s, "rwabc", "correct horse", path).unwrap();
+
+        let back = load(path, "correct horse").unwrap();
+        assert_eq!(back.mnemonic, "a b c");
+        assert_eq!(back.totp_secret.as_deref(), Some("XYZ"));
+        assert!(load(path, "wrong").is_err());
+        assert_eq!(peek_address(path).as_deref(), Some("rwabc"));
+
+        // Tampering with the public address must break decryption
+        let edited = std::fs::read_to_string(path).unwrap().replace("rwabc", "rwabd");
+        std::fs::write(path, edited).unwrap();
+        assert!(load(path, "correct horse").is_err());
+        let _ = std::fs::remove_file(path);
+    }
 }
