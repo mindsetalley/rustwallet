@@ -1,0 +1,8 @@
+target/
+node_modules/
+wallet*.json
+*.profile.json
+chain.json
+pending.jsonl
+*.tmp
+*.bak.*
